@@ -3,11 +3,11 @@ FROM python:3.11-slim
 WORKDIR /app
 
 # Copy requirements and install dependencies
-COPY trading_bot/requirements.txt .
+COPY engine/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy the entire trading_bot folder
-COPY trading_bot/ ./trading_bot/
+# Copy the entire engine folder
+COPY engine/ ./engine/
 
 # Run the engine
-CMD ["python", "trading_bot/main.py"]
+CMD ["python", "engine/main.py"]
