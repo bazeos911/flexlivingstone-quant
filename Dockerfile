@@ -10,4 +10,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY engine/ ./engine/
 
 # Run the engine
-CMD ["python", "engine/main.py"]
+CMD ["python", "-m", "engine.main"]
