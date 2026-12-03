@@ -3,3 +3,6 @@ numpy
 requests
 yfinance
 python-dotenv
+scikit-learn
+xgboost
+joblib

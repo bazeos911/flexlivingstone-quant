@@ -1,15 +1,17 @@
 import logging
 import pandas as pd
 import time
+import numpy as np
+import requests
 
 from engine.config import SIZE, DRY_RUN, POINT_VALUE, TICK_SIZE
 from engine.execution.trade_manager import send_telegram_alert, log_trade_to_dashboard
+from engine.ml_model.predictor import get_ml_probability
 
 log = logging.getLogger("scalper_strategy")
 
-# Cooldown tracker
 LAST_TRADE_TIME = 0
-COOLDOWN_SECONDS = 300 # Wait 5 minutes between scalps
+COOLDOWN_SECONDS = 300 
 
 def calculate_vwap(df):
     v = df['lastTradedVolume'].fillna(1.0).replace(0, 1.0).astype(float)
@@ -18,6 +20,21 @@ def calculate_vwap(df):
 
 def calculate_ema(series, period):
     return series.ewm(span=period, adjust=False).mean()
+
+def calculate_rsi(series, period=14):
+    delta = series.diff()
+    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
+    rs = gain / loss
+    return 100 - (100 / (1 + rs))
+
+def calculate_atr(df, period=14):
+    high_low = df['highPrice'] - df['lowPrice']
+    high_close = np.abs(df['highPrice'] - df['closePrice'].shift())
+    low_close = np.abs(df['lowPrice'] - df['closePrice'].shift())
+    ranges = pd.concat([high_low, high_close, low_close], axis=1)
+    true_range = np.max(ranges, axis=1)
+    return true_range.rolling(window=period).mean()
 
 def points_to_price(epic: str, points: float) -> float:
     return points * POINT_VALUE.get(epic, 1.0)
@@ -31,7 +48,6 @@ def run_scalper_cycle(client):
     EPIC = "BTCUSD"
     log.info(f"⚡ [SCALPER] Analyzing {EPIC} for micro-trends...")
 
-    # Cooldown check
     if time.time() - LAST_TRADE_TIME < COOLDOWN_SECONDS:
         return
 
@@ -42,7 +58,7 @@ def run_scalper_cycle(client):
         return
 
     prices = data.get("prices", [])
-    if len(prices) < 20: return
+    if len(prices) < 30: return
 
     df = pd.DataFrame(prices)
     
@@ -56,11 +72,15 @@ def run_scalper_cycle(client):
         df['lastTradedVolume'] = 1.0
 
     df = df.dropna(subset=["highPrice", "lowPrice", "closePrice"]).reset_index(drop=True)
-    if len(df) < 20: return
+    if len(df) < 30: return
 
+    # 1. Calculate Indicators
     df['vwap'] = calculate_vwap(df)
     df['ema9'] = calculate_ema(df['closePrice'], 9)
     df['ema21'] = calculate_ema(df['closePrice'], 21)
+    df['rsi'] = calculate_rsi(df['closePrice'])
+    df['atr'] = calculate_atr(df)
+    df['candle_size'] = df['highPrice'] - df['lowPrice']
 
     current_price = df['closePrice'].iloc[-1]
     current_vwap = df['vwap'].iloc[-1]
@@ -69,6 +89,7 @@ def run_scalper_cycle(client):
 
     log.info(f"⚡ [SCALPER] {EPIC} | Price={current_price:.2f} | VWAP={current_vwap:.2f} | EMA9={current_ema9:.2f} | EMA21={current_ema21:.2f}")
 
+    # 2. Basic Math Signal
     action = "HOLD"
     if current_ema9 > current_ema21 and current_price > current_vwap:
         action = "BUY"
@@ -77,7 +98,18 @@ def run_scalper_cycle(client):
 
     if action == "HOLD": return
 
-    # Execution Defense
+    # 3. XGBoost ML Filter
+    prob_up = get_ml_probability(df)
+    log.info(f"🧠 [ML MODEL] Probability of next candle going UP: {prob_up*100:.1f}%")
+
+    if action == "BUY" and prob_up < 0.52:
+        log.info(f"❌ [ML VETO] Blocked BUY trade. Probability ({prob_up*100:.1f}%) is too low.")
+        return
+    if action == "SELL" and prob_up > 0.48:
+        log.info(f"❌ [ML VETO] Blocked SELL trade. Probability ({prob_up*100:.1f}%) is too high.")
+        return
+
+    # 4. Execution Defense
     try:
         open_positions = client.get_positions().get("positions", [])
         if any((p.get("market") or {}).get("epic") == EPIC for p in open_positions):
@@ -85,7 +117,6 @@ def run_scalper_cycle(client):
             return
     except Exception: return
 
-    # Wider Stops for BTC volatility
     SL_POINTS = 100
     TP_POINTS = 200
 
@@ -101,10 +132,9 @@ def run_scalper_cycle(client):
     try:
         resp = client.place_position(EPIC, action, SIZE, stop_level, profit_level)
         log.info(f"   🚀 [SCALPER] ORDER PLACED: {EPIC} {action}")
-        LAST_TRADE_TIME = time.time() # Start cooldown
+        LAST_TRADE_TIME = time.time() 
         
-        send_telegram_alert(f"⚡ SCALP TRADE PLACED\nMarket: {EPIC}\nAction: {action}\nPrice: {current_price}")
-        log_trade_to_dashboard(EPIC, action, current_price, stop_level, profit_level, "VWAP/EMA Scalp")
+        send_telegram_alert(f"⚡ SCALP TRADE PLACED\nMarket: {EPIC}\nAction: {action}\nPrice: {current_price}\nML Confidence: {prob_up*100:.1f}%")
+        log_trade_to_dashboard(EPIC, action, current_price, stop_level, profit_level, f"ML Prob: {prob_up*100:.1f}%")
     except Exception as e:
         log.error(f"   ❌ [SCALPER] EXECUTION ERROR: {e}")
-        send_telegram_alert(f"❌ SCALP TRADE FAILED\nMarket: {EPIC}\nAction: {action}\nReason: {e}")
