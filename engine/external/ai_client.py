@@ -1,11 +1,8 @@
 import json
 import logging
 import requests
-import sys
-import os
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from trading_bot.config import AI_URL, AI_MODEL
+from engine.config import AI_URL, AI_MODEL
 
 log = logging.getLogger("ai_client")
 
@@ -17,7 +14,6 @@ AI_SYSTEM_PROMPT = (
 )
 
 def ask_ai(headline: str, epic: str, timeout: float = 15.0) -> str:
-    """FAIL-SAFE: Returns HOLD if AI fails to respond or times out."""
     payload = {
         "model": AI_MODEL,
         "messages": [
@@ -27,35 +23,25 @@ def ask_ai(headline: str, epic: str, timeout: float = 15.0) -> str:
         "temperature": 0.0,
         "response_format": {"type": "json_object"},
     }
-    
     try:
         try:
             r = requests.post(AI_URL, json=payload, timeout=timeout)
             r.raise_for_status()
         except requests.HTTPError:
-            # Retry without response_format if the gateway rejects it
             payload.pop("response_format", None)
             r = requests.post(AI_URL, json=payload, timeout=timeout)
             r.raise_for_status()
-            
         content = r.json()["choices"][0]["message"]["content"]
     except Exception as e:
-        log.error(f"❌ AI GATEWAY ERROR: {e}. Blocking trade.")
+        log.error(f"AI GATEWAY ERROR: {e}")
         return "HOLD"
 
     try:
         action = str(json.loads(content).get("action", "HOLD")).upper()
     except json.JSONDecodeError:
         s, e = content.find("{"), content.rfind("}")
-        if s == -1 or e <= s: 
-            log.error(f"❌ AI returned invalid JSON.")
-            return "HOLD"
-        try: 
-            action = str(json.loads(content[s:e + 1]).get("action", "HOLD")).upper()
-        except Exception: 
-            return "HOLD"
+        if s == -1 or e <= s: return "HOLD"
+        try: action = str(json.loads(content[s:e + 1]).get("action", "HOLD")).upper()
+        except Exception: return "HOLD"
 
-    if action not in {"BUY", "SELL", "HOLD"}:
-        return "HOLD"
-        
-    return action
+    return action if action in {"BUY", "SELL", "HOLD"} else "HOLD"
