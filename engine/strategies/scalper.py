@@ -1,12 +1,15 @@
 import logging
 import pandas as pd
-import time
+
+from engine.config import SIZE, DRY_RUN, POINT_VALUE, TICK_SIZE
+from engine.execution.trade_manager import send_telegram_alert, log_trade_to_dashboard
 
 log = logging.getLogger("scalper_strategy")
 
 def calculate_vwap(df):
-    """Calculates Volume Weighted Average Price."""
-    v = df['volume'].astype(float)
+    """Calculates Volume Weighted Average Price safely."""
+    # Fallback to 1.0 if volume is missing or zero
+    v = df['lastTradedVolume'].fillna(1.0).replace(0, 1.0).astype(float)
     tp = (df['highPrice'] + df['lowPrice'] + df['closePrice']) / 3
     return (tp * v).cumsum() / v.cumsum()
 
@@ -14,17 +17,20 @@ def calculate_ema(series, period):
     """Calculates Exponential Moving Average."""
     return series.ewm(span=period, adjust=False).mean()
 
+def points_to_price(epic: str, points: float) -> float:
+    return points * POINT_VALUE.get(epic, 1.0)
+
+def round_to_tick(epic: str, price: float) -> float:
+    tick = TICK_SIZE.get(epic, 0.01)
+    return round(price / tick) * tick
+
 def run_scalper_cycle(client):
-    """
-    Runs one cycle of the Scalper Strategy.
-    Focuses ONLY on BTCUSD.
-    """
+    """Runs one cycle of the Scalper Strategy. Focuses ONLY on BTCUSD."""
     EPIC = "BTCUSD"
     log.info(f"⚡ [SCALPER] Analyzing {EPIC} for micro-trends...")
 
-    # 1. Fetch the last 50 candles (fast timeframe)
+    # 1. Fetch the last 50 candles
     try:
-        # We use MINUTE_1 for scalping (1-minute candles)
         data = client.get_prices(EPIC, resolution="MINUTE", max_n=50)
     except Exception as e:
         log.error(f"❌ [SCALPER] Failed to fetch prices: {e}")
@@ -37,22 +43,25 @@ def run_scalper_cycle(client):
 
     df = pd.DataFrame(prices)
     
-    # Safely extract bid prices
-    for col in ("highPrice", "lowPrice", "closePrice", "volume"):
-        if col in df.columns:
-            df[col] = df[col].apply(lambda x: x.get('bid') if isinstance(x, dict) else x)
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+    # Extract dict values for prices and volume
+    for col in ("highPrice", "lowPrice", "closePrice"):
+        df[col] = df[col].apply(lambda x: x.get('bid') if isinstance(x, dict) else x)
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     
+    # Handle lastTradedVolume separately
+    if 'lastTradedVolume' in df.columns:
+        df['lastTradedVolume'] = pd.to_numeric(df['lastTradedVolume'], errors="coerce")
+    else:
+        df['lastTradedVolume'] = 1.0
+
     df = df.dropna(subset=["highPrice", "lowPrice", "closePrice"]).reset_index(drop=True)
-    
     if len(df) < 20: return
 
-    # 2. Calculate Fast Indicators
+    # 2. Fast Indicators
     df['vwap'] = calculate_vwap(df)
     df['ema9'] = calculate_ema(df['closePrice'], 9)
     df['ema21'] = calculate_ema(df['closePrice'], 21)
 
-    # 3. Get the latest values
     current_price = df['closePrice'].iloc[-1]
     current_vwap = df['vwap'].iloc[-1]
     current_ema9 = df['ema9'].iloc[-1]
@@ -60,30 +69,46 @@ def run_scalper_cycle(client):
 
     log.info(f"⚡ [SCALPER] {EPIC} | Price={current_price:.2f} | VWAP={current_vwap:.2f} | EMA9={current_ema9:.2f} | EMA21={current_ema21:.2f}")
 
-    # 4. The Scalping Logic (EMA Crossover + VWAP confirmation)
+    # 3. Strategy Logic
     action = "HOLD"
-    
-    # BUY Signal: EMA9 crosses above EMA21 AND Price is above VWAP
     if current_ema9 > current_ema21 and current_price > current_vwap:
         action = "BUY"
-    
-    # SELL Signal: EMA9 crosses below EMA21 AND Price is below VWAP
     elif current_ema9 < current_ema21 and current_price < current_vwap:
         action = "SELL"
 
     if action == "HOLD":
-        log.info("⚡ [SCALPER] No clear micro-trend. HOLD.")
         return
 
-    # 5. Execution Defense (Are we already in a BTC trade?)
+    # 4. Execution Defense (Already in trade?)
     try:
         open_positions = client.get_positions().get("positions", [])
         if any((p.get("market") or {}).get("epic") == EPIC for p in open_positions):
             log.info(f"⏭️ [SCALPER] Already in a {EPIC} position. Skipping.")
             return
-    except Exception as e:
-        log.error(f"❌ [SCALPER] Failed to check positions: {e}")
+    except Exception:
         return
 
-    # 6. Execute the Trade
-    log.info(f"🚀 [SCALPER] SIGNAL: {action} {EPIC}")
+    # 5. Execution
+    # For scalping, we use tighter SL and TP (50 points SL, 100 points TP)
+    SL_POINTS = 50
+    TP_POINTS = 100
+
+    sl_dist = points_to_price(EPIC, SL_POINTS)
+    tp_dist = points_to_price(EPIC, TP_POINTS)
+    stop_level = round_to_tick(EPIC, current_price - sl_dist) if action == "BUY" else round_to_tick(EPIC, current_price + sl_dist)
+    profit_level = round_to_tick(EPIC, current_price + tp_dist) if action == "BUY" else round_to_tick(EPIC, current_price - tp_dist)
+
+    log.info(f"🚀 [SCALPER] SIGNAL: {action} {EPIC} | SL={stop_level} TP={profit_level}")
+
+    if DRY_RUN:
+        log.info(f"   [SCALPER DRY_RUN] Would place {action} {EPIC}")
+        return
+
+    try:
+        resp = client.place_position(EPIC, action, SIZE, stop_level, profit_level)
+        log.info(f"   🚀 [SCALPER] ORDER PLACED: {EPIC} {action} | {resp.get('dealReference')}")
+        
+        send_telegram_alert(f"⚡ SCALP TRADE\nMarket: {EPIC}\nAction: {action}\nPrice: {current_price}")
+        log_trade_to_dashboard(EPIC, action, current_price, stop_level, profit_level, "VWAP/EMA Scalp")
+    except Exception as e:
+        log.error(f"   ❌ [SCALPER] EXECUTION ERROR: {e}")
