@@ -25,7 +25,7 @@ def run_scalper_cycle(client):
     # 1. Fetch the last 50 candles (fast timeframe)
     try:
         # We use MINUTE_1 for scalping (1-minute candles)
-        data = client.get_prices(EPIC, resolution="MINUTE_1", max_n=50)
+        data = client.get_prices(EPIC, resolution="MINUTE", max_n=50)
     except Exception as e:
         log.error(f"❌ [SCALPER] Failed to fetch prices: {e}")
         return
