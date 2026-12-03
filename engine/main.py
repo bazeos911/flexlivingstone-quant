@@ -48,6 +48,7 @@ def run_cycle(client: CapitalClient):
     trades_this_cycle = 0
     
     for current_epic in EPICS:
+        time.sleep(2) # Sleep to prevent Yahoo/Broker rate limits
         log.info(f"🔍 Analyzing {current_epic}...")
         
         # Limit: Max 2 trades per cycle to prevent over-exposure
