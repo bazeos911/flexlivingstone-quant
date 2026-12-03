@@ -84,4 +84,8 @@ class CapitalClient:
             "stopLevel": stop_level,
             "profitLevel": profit_level,
         }
-        return self._req("POST", "/positions", json=body).json()
+        try:
+            return self._req("POST", "/positions", json=body).json()
+        except requests.HTTPError as e:
+            log.error(f"CAPITAL.COM REJECTED ORDER: {e.response.text}")
+            raise e
