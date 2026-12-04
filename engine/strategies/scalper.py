@@ -11,7 +11,7 @@ from engine.ml_model.predictor import get_ml_probability
 log = logging.getLogger("scalper_strategy")
 
 LAST_TRADE_TIME = 0
-COOLDOWN_SECONDS = 300 
+COOLDOWN_SECONDS = 900 # 15 minutes (aligns with candle timeframe)
 
 def calculate_vwap(df):
     v = df['lastTradedVolume'].fillna(1.0).replace(0, 1.0).astype(float)
@@ -52,7 +52,8 @@ def run_scalper_cycle(client):
         return
 
     try:
-        data = client.get_prices(EPIC, resolution="MINUTE", max_n=50)
+        # SWITCHED TO 15-MINUTE CANDLES
+        data = client.get_prices(EPIC, resolution="MINUTE_15", max_n=50)
     except Exception as e:
         log.error(f"❌ [SCALPER] Failed to fetch prices: {e}")
         return
@@ -74,7 +75,6 @@ def run_scalper_cycle(client):
     df = df.dropna(subset=["highPrice", "lowPrice", "closePrice"]).reset_index(drop=True)
     if len(df) < 30: return
 
-    # 1. Calculate Indicators
     df['vwap'] = calculate_vwap(df)
     df['ema9'] = calculate_ema(df['closePrice'], 9)
     df['ema21'] = calculate_ema(df['closePrice'], 21)
@@ -87,9 +87,8 @@ def run_scalper_cycle(client):
     current_ema9 = df['ema9'].iloc[-1]
     current_ema21 = df['ema21'].iloc[-1]
 
-    log.info(f"⚡ [SCALPER] {EPIC} | Price={current_price:.2f} | VWAP={current_vwap:.2f} | EMA9={current_ema9:.2f} | EMA21={current_ema21:.2f}")
+    log.info(f"⚡ [SCALPER 15M] {EPIC} | Price={current_price:.2f} | VWAP={current_vwap:.2f} | EMA9={current_ema9:.2f} | EMA21={current_ema21:.2f}")
 
-    # 2. Basic Math Signal
     action = "HOLD"
     if current_ema9 > current_ema21 and current_price > current_vwap:
         action = "BUY"
@@ -98,9 +97,8 @@ def run_scalper_cycle(client):
 
     if action == "HOLD": return
 
-    # 3. XGBoost ML Filter
     prob_up = get_ml_probability(df)
-    log.info(f"🧠 [ML MODEL] Probability of next candle going UP: {prob_up*100:.1f}%")
+    log.info(f"🧠 [ML MODEL] Probability of next 15m candle going UP: {prob_up*100:.1f}%")
 
     if action == "BUY" and prob_up < 0.52:
         log.info(f"❌ [ML VETO] Blocked BUY trade. Probability ({prob_up*100:.1f}%) is too low.")
@@ -109,7 +107,6 @@ def run_scalper_cycle(client):
         log.info(f"❌ [ML VETO] Blocked SELL trade. Probability ({prob_up*100:.1f}%) is too high.")
         return
 
-    # 4. Execution Defense
     try:
         open_positions = client.get_positions().get("positions", [])
         if any((p.get("market") or {}).get("epic") == EPIC for p in open_positions):
@@ -117,8 +114,9 @@ def run_scalper_cycle(client):
             return
     except Exception: return
 
-    SL_POINTS = 100
-    TP_POINTS = 200
+    # WIDENED STOPS FOR 15M TIMEFRAME
+    SL_POINTS = 150
+    TP_POINTS = 300
 
     sl_dist = points_to_price(EPIC, SL_POINTS)
     tp_dist = points_to_price(EPIC, TP_POINTS)
@@ -134,7 +132,7 @@ def run_scalper_cycle(client):
         log.info(f"   🚀 [SCALPER] ORDER PLACED: {EPIC} {action}")
         LAST_TRADE_TIME = time.time() 
         
-        send_telegram_alert(f"⚡ SCALP TRADE PLACED\nMarket: {EPIC}\nAction: {action}\nPrice: {current_price}\nML Confidence: {prob_up*100:.1f}%")
-        log_trade_to_dashboard(EPIC, action, current_price, stop_level, profit_level, f"ML Prob: {prob_up*100:.1f}%")
+        send_telegram_alert(f"⚡ 15M SCALP PLACED\nMarket: {EPIC}\nAction: {action}\nPrice: {current_price}\nML Conf: {prob_up*100:.1f}%")
+        log_trade_to_dashboard(EPIC, action, current_price, stop_level, profit_level, f"15M ML Prob: {prob_up*100:.1f}%")
     except Exception as e:
         log.error(f"   ❌ [SCALPER] EXECUTION ERROR: {e}")

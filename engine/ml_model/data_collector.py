@@ -4,10 +4,10 @@ import time
 import os
 
 def download_historical_data():
-    print("🚀 Starting 10-year BTC 5m data download from Binance...")
+    print("🚀 Starting 10-year BTC 15m data download from Binance...")
     
     symbol = 'BTCUSDT'
-    interval = '5m'
+    interval = '15m'
     
     # Start date: August 2017 (When Binance started)
     start_time = int(pd.Timestamp('2017-08-17').timestamp() * 1000)
@@ -62,7 +62,7 @@ def download_historical_data():
     df = df[['timestamp', 'open', 'high', 'low', 'close', 'volume']]
     
     # Save to CSV
-    filename = "btc_5m_10years.csv"
+    filename = "btc_15m_10years.csv"
     df.to_csv(filename, index=False)
     
     print(f"🎉 Successfully saved {len(df)} candles to {filename}!")

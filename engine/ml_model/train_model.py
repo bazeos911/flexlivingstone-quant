@@ -23,7 +23,7 @@ def calculate_atr(df, period=14):
 
 def train_xgboost():
     print("🧠 Loading 10 years of BTC data...")
-    df = pd.read_csv("btc_5m_10years.csv")
+    df = pd.read_csv("btc_15m_10years.csv")
     
     print("🔧 Engineering features (Indicators)...")
     # Calculate Indicators
@@ -79,8 +79,8 @@ def train_xgboost():
     print(classification_report(y_test, predictions))
     
     # Save the model to disk
-    model_filename = "xgboost_btc_model.pkl"
-    joblib.dump(model, model_filename)
+    model_filename = "xgboost_btc_15m_model.json"
+    model.get_booster().save_model(model_filename)
     print(f"💾 Model saved as {model_filename}")
 
 if __name__ == "__main__":
